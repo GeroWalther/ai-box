@@ -1,0 +1,81 @@
+/* Mac Screen (phone): the Mac's screenshot, tap-to-click, keys, and asking. */
+.screen-remote {
+  height: 100%;
+  overflow-y: auto;
+  padding: 12px 16px 24px;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  color: var(--text);
+}
+.sr-bar, .sr-row { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; }
+.sr-bar { justify-content: space-between; }
+.sr-modes, .sr-actions { display: flex; gap: 6px; }
+.sr-chip {
+  padding: 7px 12px;
+  border: 1px solid var(--border);
+  border-radius: 999px;
+  background: var(--panel);
+  color: var(--text);
+  font-size: 13px;
+  font-weight: 600;
+  cursor: pointer;
+}
+.sr-chip.on { background: var(--accent); border-color: var(--accent); color: var(--on-accent); }
+.sr-chip:disabled { opacity: 0.5; }
+.sr-status { margin: 0; color: var(--muted); font-size: 13px; }
+.sr-shot {
+  position: relative;
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  overflow: hidden;
+  background: var(--panel);
+}
+.sr-shot img { display: block; width: 100%; height: auto; user-select: none; -webkit-user-select: none; }
+.sr-shot.armed { border-color: var(--accent); }
+.sr-shot.armed img { cursor: crosshair; }
+.sr-shot.busy img { opacity: 0.75; }
+.sr-empty { padding: 48px 16px; text-align: center; color: var(--muted); }
+.sr-mark {
+  position: absolute;
+  width: 28px;
+  height: 28px;
+  margin: -14px 0 0 -14px;
+  border: 3px solid var(--accent);
+  border-radius: 50%;
+  pointer-events: none;
+  animation: sr-ping 0.9s ease-out forwards;
+}
+@keyframes sr-ping { from { transform: scale(0.4); opacity: 1; } to { transform: scale(1.4); opacity: 0; } }
+.sr-type { display: flex; gap: 6px; }
+.sr-type input, .sr-ask textarea {
+  flex: 1;
+  min-width: 0;
+  padding: 9px 12px;
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  background: var(--panel);
+  color: var(--text);
+  font: inherit;
+  font-size: 16px; /* 16px keeps iOS from zooming the page on focus */
+}
+.sr-ask textarea { width: 100%; box-sizing: border-box; resize: vertical; }
+.sr-send {
+  padding: 9px 16px;
+  border: 0;
+  border-radius: 10px;
+  background: var(--accent);
+  color: var(--on-accent);
+  font-weight: 700;
+  cursor: pointer;
+}
+.sr-send:disabled { opacity: 0.5; }
+.sr-ask { margin-top: 6px; padding-top: 12px; border-top: 1px solid var(--border); display: flex; flex-direction: column; gap: 8px; }
+.sr-ask h3 { margin: 0; font-size: 15px; }
+.sr-ask-foot { display: flex; justify-content: flex-end; }
+.sr-steps { margin: 0; padding-left: 20px; font-size: 13px; color: var(--muted); display: flex; flex-direction: column; gap: 3px; }
+.sr-steps .pending { color: var(--text); }
+.sr-steps .failed { color: var(--danger); }
+.sr-answer > :first-child { margin-top: 0; }
+.sr-answer > :last-child { margin-bottom: 0; }
+.sr-answer { margin: 0; padding: 10px 12px; font-size: 14px; border-radius: 10px; background: var(--panel); border: 1px solid var(--border); }

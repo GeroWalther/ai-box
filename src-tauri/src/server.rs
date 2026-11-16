@@ -599,6 +599,90 @@ fn inject_key(ctx: &ServerCtx, args: Value) -> Value {
     inject_key_value(args, &key)
 }
 
+// ---- the Mac's screen, from the phone ---------------------------------------
+//
+// Seeing the screen and driving the mouse and keyboard is the most a paired
+// phone can do, so it is gated like opening a terminal: approved once on the
+// Mac (or automatically in away mode), then free for as long as it is in use.
+// Left alone for SCREEN_IDLE it lapses and the next request asks again. The Mac
+// is told with a notification whenever the phone takes the screen over.
+
+/// How long the phone keeps screen access without using it.
+const SCREEN_IDLE: std::time::Duration = std::time::Duration::from_secs(15 * 60);
+
+/// When the phone last used its screen access, if it has any. A tokio mutex,
+/// held across the approval, so a burst of requests asks the Mac once.
+static SCREEN_GRANT: tokio::sync::Mutex<Option<std::time::Instant>> = tokio::sync::Mutex::const_new(None);
+
+async fn require_screen(ctx: &ServerCtx) -> Result<(), String> {
+    let mut grant = SCREEN_GRANT.lock().await;
+    if let Some(at) = *grant {
+        if at.elapsed() < SCREEN_IDLE {
+            *grant = Some(std::time::Instant::now());
+            return Ok(());
+        }
+    }
+    require_approval(
+        ctx,
+        "Let your phone see and control this Mac?",
+        "Screenshots of this screen go to your phone, and it can click, type and press keys here.",
+    )
+    .await?;
+    *grant = Some(std::time::Instant::now());
+    crate::tasks::notify(
+        &ctx.app,
+        "Your phone is controlling this Mac",
+        "It can see the screen and use the mouse and keyboard.",
+    );
+    Ok(())
+}
+
+#[cfg(target_os = "macos")]
+#[link(name = "CoreGraphics", kind = "framework")]
+extern "C" {
+    fn CGMainDisplayID() -> u32;
+    fn CGDisplayIsAsleep(display: u32) -> bool;
+}
+
+/// Wake the Mac's display if it has gone to sleep. The phone is mostly used
+/// when nobody is at the Mac, which is exactly when the display is off, and a
+/// sleeping display captures as a black rectangle. `caffeinate -u` declares
+/// the user active, which turns it back on, and keeps it on a little while.
+async fn wake_display() {
+    #[cfg(target_os = "macos")]
+    {
+        // One keep-awake at a time: Live asks every few seconds, and each
+        // caffeinate already holds the display for 30.
+        static LAST: Mutex<Option<std::time::Instant>> = Mutex::new(None);
+        let asleep = unsafe { CGDisplayIsAsleep(CGMainDisplayID()) };
+        let due = {
+            let mut last = LAST.lock().unwrap();
+            let due = asleep || last.map_or(true, |t| t.elapsed() > std::time::Duration::from_secs(20));
+            if due {
+                *last = Some(std::time::Instant::now());
+            }
+            due
+        };
+        if due {
+            let _ = tokio::process::Command::new("/usr/bin/caffeinate").args(["-u", "-t", "30"]).spawn();
+        }
+        if asleep {
+            // Long enough for the panel to light and the desktop to be drawn.
+            tokio::time::sleep(std::time::Duration::from_millis(1500)).await;
+        }
+    }
+}
+
+/// Run a mouse/keyboard action off the async runtime: typing waits between
+/// keystrokes, and a worker thread must not sit in those sleeps.
+async fn control<F>(f: F) -> Result<Value, String>
+where
+    F: FnOnce() -> Result<String, String> + Send + 'static,
+{
+    let done = tokio::task::spawn_blocking(f).await.map_err(|e| e.to_string())??;
+    Ok(Value::String(done))
+}
+
 // ---- /rpc (one-shot commands) --------------------------------------------
 
 async fn rpc(
@@ -914,6 +998,52 @@ async fn dispatch_rpc(ctx: &ServerCtx, command: &str, args: Value) -> Result<Val
             crate::pty::pty_kill_core(&s("id"), &ctx.app.state::<crate::pty::PtyRegistry>());
             Ok(Value::Null)
         }
+        // --- the Mac's screen (gated: see require_screen) ---
+        "capture_screen" => {
+            require_screen(ctx).await?;
+            wake_display().await;
+            Ok(Value::String(crate::screen::capture_screen(ctx.app.clone()).await?))
+        }
+        "screen_size" => Ok(json!(crate::screen::screen_size(ctx.app.clone())?)),
+        "control_trusted" => Ok(json!(crate::control::control_trusted())),
+        "control_status" => {
+            require_screen(ctx).await?;
+            Ok(crate::control::control_status())
+        }
+        "control_move" | "control_click" | "control_drag" | "control_scroll" | "control_type"
+        | "control_key" | "control_system" => {
+            require_screen(ctx).await?;
+            let f = |k: &str| args.get(k).and_then(|v| v.as_f64()).unwrap_or(0.0);
+            let (x, y) = (f("x"), f("y"));
+            match command {
+                "control_move" => control(move || crate::control::control_move(x, y)).await,
+                "control_click" => {
+                    let button = args.get("button").and_then(|v| v.as_str()).unwrap_or("left").to_string();
+                    let count = args.get("count").and_then(|v| v.as_i64()).unwrap_or(1);
+                    control(move || crate::control::control_click(x, y, button, count)).await
+                }
+                "control_drag" => {
+                    let (x1, y1, x2, y2) = (f("x1"), f("y1"), f("x2"), f("y2"));
+                    control(move || crate::control::control_drag(x1, y1, x2, y2)).await
+                }
+                "control_scroll" => {
+                    let (dx, dy) = (f("dx"), f("dy"));
+                    control(move || crate::control::control_scroll(x, y, dx, dy)).await
+                }
+                "control_type" => {
+                    let text = s("text");
+                    control(move || crate::control::control_type(text)).await
+                }
+                "control_key" => {
+                    let combo = s("combo");
+                    control(move || crate::control::control_key(combo)).await
+                }
+                _ => {
+                    let (action, value) = (s("action"), s("value"));
+                    control(move || crate::control::control_system(action, value)).await
+                }
+            }
+        }
         other => Err(format!("unknown or non-RPC command: {other}")),
     }
 }
@@ -1054,6 +1184,8 @@ async fn dispatch_ws(
             .to_string()
     };
     match command {
+        // Screen Assist's replies, streamed, on the Mac's key.
+        "chat_completion_stream" => crate::chatstream::chat_stream_core(params(&inject_key(ctx, args.clone()))?, sink).await,
         "generate_text" => {
             crate::generate_text_core(params(&inject_key(ctx, args.clone()))?, sink, cancel).await?;
             Ok(Value::Null)

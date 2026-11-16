@@ -31,6 +31,7 @@ import WriteView from "./features/write/WriteView";
 import Terminal from "./components/Terminal";
 import SettingsModal from "./components/SettingsModal";
 import RemoteApprovalListener from "./components/RemoteApprovalListener";
+import ScreenRemote from "./components/ScreenRemote";
 import StorageWarning from "./components/StorageWarning";
 import ImagePanel from "./components/ImagePanel";
 import VideoPanel from "./components/VideoPanel";
@@ -47,7 +48,7 @@ const ICON_STROKE = {
   strokeLinejoin: "round" as const,
 };
 
-type ViewKey = "chat" | "write" | "images" | "video" | "terminal";
+type ViewKey = "chat" | "write" | "images" | "video" | "terminal" | "screen";
 
 // A−/A+ for the views that aren't the terminal (which sizes its own font):
 // each view keeps its own zoom, remembered across launches.
@@ -119,12 +120,26 @@ const SECTIONS: { key: ViewKey; label: string; icon: React.ReactNode }[] = [
       </svg>
     ),
   },
+  // The Mac's own screen, seen and used from the phone. Phone only: see `sections`.
+  {
+    key: "screen",
+    label: "Mac Screen",
+    icon: (
+      <svg viewBox="0 0 24 24" {...ICON_STROKE}>
+        <rect x="2" y="3" width="20" height="14" rx="2" />
+        <path d="M8 21h8M12 17v4" />
+      </svg>
+    ),
+  },
 ];
+
+/** The sections this device offers: Mac Screen only makes sense away from the Mac. */
+const sections = () => SECTIONS.filter((s) => s.key !== "screen" || !isTauri());
 
 /** A stored or synced view name, or the chat if it names a tab that no longer
  *  exists (the separate Assistant tab became part of the chat). */
 function asView(v: string | null | undefined): ViewKey {
-  return SECTIONS.some((s) => s.key === v) ? (v as ViewKey) : "chat";
+  return sections().some((s) => s.key === v) ? (v as ViewKey) : "chat";
 }
 
 export default function App() {
@@ -454,7 +469,7 @@ export default function App() {
         </div>
 
         <nav className="sidebar-sections">
-          {SECTIONS.map((s) => (
+          {sections().map((s) => (
             <button
               key={s.key}
               className={view === s.key ? "sidebar-sec active" : "sidebar-sec"}
@@ -593,6 +608,8 @@ export default function App() {
             sidebarSlot={sidebarSlot}
             onCloseDrawer={() => setDrawerOpen(false)}
           />
+        ) : view === "screen" ? (
+          <ScreenRemote settings={settings} />
         ) : (
           <Terminal sidebarSlot={sidebarSlot} onCloseDrawer={() => setDrawerOpen(false)} />
         )}
