@@ -296,17 +296,27 @@ pub fn control_type(text: String) -> Result<String, String> {
         return Ok("Nothing to type.".into());
     }
     let src = source()?;
-    // Chunked: CGEventKeyboardSetUnicodeString truncates long strings, and a
-    // burst of hundreds of characters outruns some text fields.
-    for chunk in text.chars().collect::<Vec<_>>().chunks(18) {
-        let s: String = chunk.iter().collect();
+    // One key event per character. A single event can carry a longer string,
+    // but most apps (Chrome, Electron, terminals) read only its first
+    // character, so "hello" arrived as "h". Newlines and tabs press the real
+    // Return and Tab keys, because a "\n" string is ignored by many fields.
+    let mut chars = text.chars().peekable();
+    while let Some(c) = chars.next() {
+        let (code, s) = match c {
+            '\r' if chars.peek() == Some(&'\n') => continue,
+            '\n' | '\r' => (36u16, None),
+            '\t' => (48u16, None),
+            c => (0u16, Some(c.to_string())),
+        };
         for down in [true, false] {
-            let ev = CGEvent::new_keyboard_event(src.clone(), 0, down)
+            let ev = CGEvent::new_keyboard_event(src.clone(), code, down)
                 .map_err(|_| "could not build a key event".to_string())?;
-            ev.set_string(&s);
+            if let Some(s) = &s {
+                ev.set_string(s);
+            }
             post(ev);
         }
-        settle(16);
+        settle(8);
     }
     settle(200);
     Ok(format!("Typed {:?}.", truncate(&text, 60)))
@@ -332,6 +342,13 @@ pub fn control_key(combo: String) -> Result<String, String> {
         }
     }
     let code = code.ok_or_else(|| format!("I don't know the key {combo:?}."))?;
+    // A real arrow key always arrives flagged as keypad + fn, and macOS's
+    // system shortcuts (⌃← / ⌃→ to switch desktops, ⌃↓ for an app's windows)
+    // only match an arrow that carries them. Without these, a posted ⌃→
+    // reached the app in front and the desktop never moved.
+    if (123..=126).contains(&code) {
+        flags |= CGEventFlags::CGEventFlagNumericPad | CGEventFlags::CGEventFlagSecondaryFn;
+    }
     let src = source()?;
     for down in [true, false] {
         let ev = CGEvent::new_keyboard_event(src.clone(), code, down)
@@ -375,6 +392,11 @@ fn keycode(name: &str) -> Option<u16> {
         "pageup" => 116,
         "pagedown" => 121,
         "forwarddelete" => 117,
+        // Spelled out: "-" separates keys in a combo, and "`" is missing from
+        // the letter table above. ("cmd+minus" zooms out, "cmd+grave" cycles an
+        // app's windows.)
+        "minus" => 27,
+        "grave" | "backtick" => 50,
         "f1" => 122,
         "f2" => 120,
         "f3" => 99,
