@@ -42,6 +42,23 @@ if (!overlay) {
 
 if (overlay) document.documentElement.dataset.overlay = overlay;
 
+// Phone: an open on-screen keyboard covers the bottom of the page without
+// shrinking it (iOS never resizes the layout viewport), which hid the terminal's
+// key bar and the line being typed. Size and place the app to the part of the
+// screen the keyboard leaves visible instead.
+if (!overlay && !("__TAURI_INTERNALS__" in window) && window.visualViewport) {
+  const vv = window.visualViewport;
+  document.documentElement.dataset.phoneFit = "";
+  const root = document.documentElement.style;
+  const fit = () => {
+    root.setProperty("--app-h", `${Math.round(vv.height)}px`);
+    root.setProperty("--app-top", `${Math.round(vv.offsetTop)}px`);
+  };
+  vv.addEventListener("resize", fit);
+  vv.addEventListener("scroll", fit);
+  fit();
+}
+
 ReactDOM.createRoot(document.getElementById("root") as HTMLElement).render(
   <React.StrictMode>
     <ErrorBoundary>

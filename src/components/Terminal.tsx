@@ -16,7 +16,7 @@ import { FitAddon } from "@xterm/addon-fit";
 import "@xterm/xterm/css/xterm.css";
 import { ptyOpen, ptyWrite, ptyResize, ptyKill, notifyUser } from "../lib/api";
 import { quoteForShell, useFileDrop } from "../hooks/useFileDrop";
-import { cancelStream } from "../lib/transport";
+import { cancelStream, isTauri } from "../lib/transport";
 import { remoteStoreMerge } from "../lib/remoteStore";
 import { SidebarSlot } from "./SidebarList";
 import SidebarList from "./SidebarList";
@@ -37,6 +37,14 @@ function fromB64(s: string): Uint8Array {
   for (let i = 0; i < bin.length; i++) arr[i] = bin.charCodeAt(i);
   return arr;
 }
+/** The live xterm behind each tab, so the phone's key bar can ask which arrow
+ *  sequences the program running in it expects. */
+const terms = new Map<string, XTerm>();
+
+/** Ctrl on the phone's key bar is sticky: tap it, then a letter on the phone's
+ *  own keyboard, and that letter goes as Ctrl+letter (Ctrl, C → ^C). */
+const stickyCtrl = { on: false, changed: (_on: boolean) => {} };
+
 function uid(): string {
   return typeof crypto !== "undefined" && crypto.randomUUID
     ? crypto.randomUUID()
@@ -222,6 +230,111 @@ export default function Terminal({ sidebarSlot, onCloseDrawer }: Props) {
           />
         ))}
       </div>
+      {!isTauri() && <KeyBar ptyId={activeId} />}
+    </div>
+  );
+}
+
+// ---- keys a phone keyboard doesn't have --------------------------------------
+//
+// Claude's menus, `git add -p`, fzf and the like want arrows, Esc, Tab and
+// Return, and a phone's keyboard has none of them (and closes or covers the
+// screen when you open it). This bar sends them straight to the shell. Buttons
+// don't take focus, so an open keyboard stays open.
+
+type Key = { label: string; seq: string | ((t: XTerm | undefined) => string); repeat?: boolean; title: string };
+
+const arrow = (c: string) => (t: XTerm | undefined) =>
+  t?.modes.applicationCursorKeysMode ? `\x1bO${c}` : `\x1b[${c}`;
+
+// Most-used first: Claude's prompts are answered with ↑/↓ and Return.
+const KEYS: Key[] = [
+  { label: "↑", seq: arrow("A"), repeat: true, title: "Up" },
+  { label: "↓", seq: arrow("B"), repeat: true, title: "Down" },
+  { label: "⏎", seq: "\r", title: "Return" },
+  { label: "Esc", seq: "\x1b", title: "Escape" },
+  { label: "←", seq: arrow("D"), repeat: true, title: "Left" },
+  { label: "→", seq: arrow("C"), repeat: true, title: "Right" },
+  { label: "Tab", seq: "\t", title: "Tab" },
+  { label: "⇧Tab", seq: "\x1b[Z", title: "Shift+Tab" },
+  { label: "^C", seq: "\x03", title: "Ctrl+C" },
+  { label: "1", seq: "1", title: "1" },
+  { label: "2", seq: "2", title: "2" },
+  { label: "3", seq: "3", title: "3" },
+  { label: "y", seq: "y", title: "y" },
+  { label: "n", seq: "n", title: "n" },
+  { label: "⌫", seq: "\x7f", repeat: true, title: "Backspace" },
+];
+
+function KeyBar({ ptyId }: { ptyId: string }) {
+  const [ctrl, setCtrl] = useState(stickyCtrl.on);
+  const timer = useRef<number | null>(null);
+
+  useEffect(() => {
+    stickyCtrl.changed = setCtrl;
+    return () => {
+      stickyCtrl.changed = () => {};
+      stickyCtrl.on = false;
+    };
+  }, []);
+
+  const stop = () => {
+    if (timer.current != null) {
+      clearTimeout(timer.current);
+      clearInterval(timer.current);
+      timer.current = null;
+    }
+  };
+  useEffect(() => stop, []);
+
+  const send = (k: Key) => {
+    const seq = typeof k.seq === "string" ? k.seq : k.seq(terms.get(ptyId));
+    ptyWrite(ptyId, toB64(seq)).catch(() => {});
+  };
+
+  const press = (k: Key) => (e: React.PointerEvent) => {
+    e.preventDefault(); // keep focus (and the phone's keyboard) where it is
+    stop();
+    send(k);
+    if (k.repeat) {
+      // Hold to repeat, like a real key.
+      timer.current = window.setTimeout(() => {
+        timer.current = window.setInterval(() => send(k), 70);
+      }, 400);
+    }
+  };
+
+  return (
+    <div className="term-keybar" role="toolbar" aria-label="Terminal keys">
+      {KEYS.map((k) => (
+        <button
+          key={k.title}
+          type="button"
+          className="term-key"
+          title={k.title}
+          aria-label={k.title}
+          onPointerDown={press(k)}
+          onPointerUp={stop}
+          onPointerCancel={stop}
+          onPointerLeave={stop}
+          onContextMenu={(e) => e.preventDefault()}
+        >
+          {k.label}
+        </button>
+      ))}
+      <button
+        type="button"
+        className={ctrl ? "term-key on" : "term-key"}
+        title="Ctrl: tap, then a letter"
+        aria-pressed={ctrl}
+        onPointerDown={(e) => {
+          e.preventDefault();
+          stickyCtrl.on = !stickyCtrl.on;
+          setCtrl(stickyCtrl.on);
+        }}
+      >
+        Ctrl
+      </button>
     </div>
   );
 }
@@ -287,8 +400,19 @@ function TermPane({
     // shell has already exited by then, so attach spawns a fresh one.)
     const id = ptyId;
 
+    terms.set(id, term);
     const dataSub = term.onData((d) => {
-      if (!disposed) ptyWrite(id, toB64(d)).catch(() => {});
+      if (disposed) return;
+      // Sticky Ctrl from the phone's key bar: the next letter becomes Ctrl+letter.
+      if (stickyCtrl.on && d.length === 1) {
+        const c = d.toLowerCase().charCodeAt(0);
+        if ((c >= 97 && c <= 122) || "[\\]^_@".includes(d)) {
+          d = String.fromCharCode(d.toUpperCase().charCodeAt(0) & 0x1f);
+        }
+        stickyCtrl.on = false;
+        stickyCtrl.changed(false);
+      }
+      ptyWrite(id, toB64(d)).catch(() => {});
     });
 
     // A program asking for attention — Claude finishing, or waiting on a
@@ -444,6 +568,7 @@ function TermPane({
       window.removeEventListener(THEME_EVENT, onTheme);
       osc9.dispose();
       osc777.dispose();
+      if (terms.get(id) === term) terms.delete(id);
       term.dispose();
       if (termRef.current === term) termRef.current = null;
       if (fitRef.current === fit) fitRef.current = null;

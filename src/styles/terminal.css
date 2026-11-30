@@ -329,3 +329,37 @@
   font-size: 13px;
   font-weight: 500;
 }
+
+/* Phone: keys the on-screen keyboard lacks (arrows, Esc, Tab, Ctrl…), in one
+   swipeable row under the terminal. */
+.term-keybar {
+  flex: none;
+  display: flex;
+  gap: 6px;
+  padding: 6px 8px calc(6px + env(safe-area-inset-bottom, 0px));
+  overflow-x: auto;
+  overscroll-behavior-x: contain;
+  scrollbar-width: none;
+  border-top: 1px solid var(--border);
+  background: var(--panel);
+  -webkit-user-select: none;
+  user-select: none;
+}
+.term-keybar::-webkit-scrollbar { display: none; }
+.term-key {
+  flex: none;
+  min-width: 44px;
+  height: 38px;
+  padding: 0 10px;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: var(--bg);
+  color: var(--text);
+  font: 600 15px ui-monospace, SFMono-Regular, Menlo, monospace;
+  cursor: pointer;
+  touch-action: manipulation;
+  -webkit-touch-callout: none;
+  -webkit-tap-highlight-color: transparent;
+}
+.term-key:active { background: var(--panel-2); }
+.term-key.on { background: var(--accent); border-color: var(--accent); color: var(--on-accent); }

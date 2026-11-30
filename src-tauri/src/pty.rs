@@ -76,6 +76,54 @@ fn is_inherited_session_var(key: &str) -> bool {
         || key == "TERM_SESSION_ID"
 }
 
+/// A UTF-8 `LANG` for a new shell, when the environment doesn't already give it
+/// a UTF-8 locale; None to leave the environment alone.
+///
+/// An app opened from Finder or the Dock gets no LANG at all (Terminal.app and
+/// iTerm set one for their shells; we have to as well). Without it the shell
+/// runs in the "C" locale, and Japanese text copied out of it, through `pbcopy`
+/// or Claude Code's copy, landed on the clipboard read as MacRoman:
+/// "こんにちは" became "„Åì„Çì„Å´„Å°„ÅØ".
+fn utf8_lang(
+    var: impl Fn(&str) -> Option<String>,
+    apple_locale: Option<&str>,
+    installed: impl Fn(&str) -> bool,
+) -> Option<String> {
+    let is_utf8 = |v: &str| {
+        let v = v.to_ascii_lowercase();
+        v.contains("utf-8") || v.contains("utf8")
+    };
+    let set = |k: &str| var(k).filter(|v| !v.is_empty());
+    if set("LC_ALL").is_some() {
+        // LC_ALL overrides everything: a UTF-8 one is fine, any other was chosen.
+        return None;
+    }
+    if set("LC_CTYPE").is_some_and(|v| is_utf8(&v)) || set("LANG").is_some_and(|v| is_utf8(&v)) {
+        return None;
+    }
+    // The Mac's region, e.g. "en_US@rg=eszzzz" or "ja_JP", when such a locale exists.
+    let region = apple_locale
+        .map(|l| l.split('@').next().unwrap_or(l).trim())
+        .filter(|l| !l.is_empty())
+        .map(|l| format!("{l}.UTF-8"))
+        .filter(|l| installed(l));
+    Some(region.unwrap_or_else(|| "en_US.UTF-8".to_string()))
+}
+
+fn shell_utf8_lang() -> Option<String> {
+    let apple = std::process::Command::new("/usr/bin/defaults")
+        .args(["read", "-g", "AppleLocale"])
+        .output()
+        .ok()
+        .filter(|o| o.status.success())
+        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string());
+    utf8_lang(
+        |k| std::env::var(k).ok(),
+        apple.as_deref(),
+        |l| Path::new("/usr/share/locale").join(l).is_dir(),
+    )
+}
+
 /// What we keep on disk for one terminal tab between app runs.
 #[derive(Serialize, Deserialize, Default)]
 struct SavedTerm {
@@ -520,6 +568,13 @@ impl PtyRegistry {
         // Suppress zsh's reverse-video "%" end-of-line marker (shown for output
         // without a trailing newline) — it looks like stray junk in the UI.
         cmd.env("PROMPT_EOL_MARK", "");
+        // A UTF-8 locale, or Japanese (any non-ASCII) text is mangled on copy.
+        if let Some(lang) = shell_utf8_lang() {
+            cmd.env("LANG", lang);
+            if std::env::var("LC_CTYPE").is_ok_and(|v| !v.is_empty()) {
+                cmd.env_remove("LC_CTYPE"); // a non-UTF-8 one would still win over LANG
+            }
+        }
         // A shell here is a new top-level terminal, not a child of whatever
         // started AI Box. Launched from inside a Claude Code session (or from
         // Warp), the app inherits that session's variables, and a `claude` run
@@ -818,6 +873,26 @@ mod tests {
         for k in ["PATH", "HOME", "ANTHROPIC_API_KEY", "CLAUDE_CONFIG_DIR", "LANG"] {
             assert!(!is_inherited_session_var(k), "{k} should be kept");
         }
+    }
+
+    #[test]
+    fn shells_get_a_utf8_locale() {
+        let none = |_: &str| None::<String>;
+        let all = |_: &str| true;
+        // Launched from Finder: nothing set → the Mac's region, in UTF-8.
+        assert_eq!(utf8_lang(none, Some("en_US@rg=eszzzz"), all).as_deref(), Some("en_US.UTF-8"));
+        assert_eq!(utf8_lang(none, Some("ja_JP"), all).as_deref(), Some("ja_JP.UTF-8"));
+        // A region with no installed locale, or none at all → en_US.UTF-8.
+        assert_eq!(utf8_lang(none, Some("xx_YY"), |_| false).as_deref(), Some("en_US.UTF-8"));
+        assert_eq!(utf8_lang(none, None, all).as_deref(), Some("en_US.UTF-8"));
+        // Already UTF-8, or LC_ALL chosen by the user: leave it alone.
+        let lang = |k: &str| (k == "LANG").then(|| "de_DE.UTF-8".to_string());
+        assert_eq!(utf8_lang(lang, Some("en_US"), all), None);
+        let lc_all = |k: &str| (k == "LC_ALL").then(|| "C".to_string());
+        assert_eq!(utf8_lang(lc_all, Some("en_US"), all), None);
+        // LANG=C is not UTF-8.
+        let c = |k: &str| (k == "LANG").then(|| "C".to_string());
+        assert_eq!(utf8_lang(c, Some("en_US"), all).as_deref(), Some("en_US.UTF-8"));
     }
 
     #[test]

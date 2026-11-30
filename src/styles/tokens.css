@@ -88,6 +88,11 @@ body {
   /* Dynamic viewport height: on mobile browsers this excludes the URL/toolbar
      chrome, so the bottom nav sits in the visible area, not under Safari's bar. */
   height: 100dvh;
+  /* Phone with the keyboard open: only the area above it (set in main.tsx). */
+  height: var(--app-h, 100dvh);
+}
+:root[data-phone-fit] .app {
+  transform: translateY(var(--app-top, 0px));
 }
 
 /* Main content area (right of the nav rail) */
