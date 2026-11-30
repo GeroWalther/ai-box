@@ -6,19 +6,23 @@
 //   GET  /ws?token=...   → streaming commands multiplexed by request id
 //   GET  /*              → the built UI (SPA)
 //
-// Security: every /rpc and /ws call must carry the shared bearer token. Dangerous
+// Security: every /rpc and /ws call must carry the shared bearer token, or come
+// from a device signed in to the same Tailscale account as this Mac (see
+// `tailnet_owner_device`), so a phone of yours works without scanning the QR
+// code first. Dangerous
 // agent actions (shell, file writes/moves/deletes) are gated by an approval that
 // pops up ON THE DESKTOP MAC — the remote device can request, but a human at the
 // Mac must approve. Bind is LAN/Tailscale-facing; never port-forward publicly.
 
 use std::collections::HashMap;
+use std::net::{IpAddr, SocketAddr};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use axum::{
     extract::{
         ws::{Message, WebSocket, WebSocketUpgrade},
-        Path, Query, State,
+        ConnectInfo, Path, Query, State,
     },
     http::{header, HeaderMap, StatusCode, Uri},
     response::{IntoResponse, Response},
@@ -157,7 +161,9 @@ pub async fn start(
 
     let (tx, rx) = oneshot::channel::<()>();
     tokio::spawn(async move {
-        let _ = axum::serve(listener, router)
+        // Connect info: auth needs the caller's address to recognise a request
+        // relayed by `tailscale serve` (loopback) or sent from a tailnet peer.
+        let _ = axum::serve(listener, router.into_make_service_with_connect_info::<SocketAddr>())
             .with_graceful_shutdown(async {
                 let _ = rx.await;
             })
@@ -430,7 +436,7 @@ fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
     diff == 0
 }
 
-fn authorized(ctx: &ServerCtx, headers: &HeaderMap) -> bool {
+fn bearer_ok(ctx: &ServerCtx, headers: &HeaderMap) -> bool {
     if ctx.token.is_empty() {
         return false; // fail closed — never serve command endpoints without a token
     }
@@ -443,6 +449,135 @@ fn authorized(ctx: &ServerCtx, headers: &HeaderMap) -> bool {
         Some(b) => constant_time_eq(b.as_bytes(), ctx.token.as_bytes()),
         None => false,
     }
+}
+
+/// The pairing token, or failing that, one of the owner's own Tailscale devices.
+async fn authorized(ctx: &ServerCtx, headers: &HeaderMap, peer: SocketAddr) -> bool {
+    if ctx.token.is_empty() {
+        return false; // remote access was never set up: nothing is trusted
+    }
+    bearer_ok(ctx, headers) || tailnet_owner_device(headers, peer).await
+}
+
+// ---- tailnet identity ------------------------------------------------------
+//
+// A phone that has never scanned the QR code (or whose Safari / home-screen app
+// lost the saved token) has no token, yet it may well be the owner's own phone on
+// the owner's own tailnet — Tailscale has already authenticated it. So a request
+// is also let in when Tailscale vouches that it comes from a device signed in to
+// the SAME Tailscale account as this Mac:
+//
+// * via `tailscale serve` (https://<mac>.<tailnet>.ts.net): the proxy connects
+//   from loopback and sets `Tailscale-User-Login` to the caller's login. tailscaled
+//   deletes any client-supplied copy of that header first, adds none for Funnel
+//   (public) or tagged-device traffic, and a LAN client can't fake a loopback
+//   source address — so the header is trustworthy exactly when the peer is local.
+// * direct to http://100.x.y.z:<port>: the source address is a tailnet address,
+//   and `tailscale whois` names its owner.
+//
+// Anyone else — other Tailscale users the Mac is shared with, tagged servers,
+// LAN devices, Funnel visitors — still needs the token.
+
+const TS_LOGIN_HEADER: &str = "tailscale-user-login";
+
+async fn tailnet_owner_device(headers: &HeaderMap, peer: SocketAddr) -> bool {
+    let ip = peer.ip();
+    let via_serve = ip.is_loopback();
+    let login = headers
+        .get(TS_LOGIN_HEADER)
+        .and_then(|v| v.to_str().ok())
+        .map(|s| s.trim().to_string());
+    if via_serve && login.is_none() {
+        return false; // a local process or Funnel visitor, not a tailnet device
+    }
+    if !via_serve && !is_tailnet_ip(ip) {
+        return false;
+    }
+    tokio::task::spawn_blocking(move || {
+        let Some(owner) = tailnet_owner() else { return false };
+        let caller = if via_serve { login } else { whois_login(ip) };
+        caller.is_some_and(|c| c.eq_ignore_ascii_case(&owner))
+    })
+    .await
+    .unwrap_or(false)
+}
+
+fn is_tailnet_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => is_cgnat(v4),
+        // Tailscale's IPv6 range, fd7a:115c:a1e0::/48.
+        IpAddr::V6(v6) => {
+            let s = v6.segments();
+            s[0] == 0xfd7a && s[1] == 0x115c && s[2] == 0xa1e0
+        }
+    }
+}
+
+type Cached<T> = Mutex<Option<(std::time::Instant, T)>>;
+const TS_TTL: std::time::Duration = std::time::Duration::from_secs(300);
+
+/// The Tailscale login this Mac is signed in as (e.g. "me@example.com").
+fn tailnet_owner() -> Option<String> {
+    static OWNER: Cached<Option<String>> = Mutex::new(None);
+    if let Some((at, v)) = OWNER.lock().unwrap().as_ref() {
+        if at.elapsed() < TS_TTL {
+            return v.clone();
+        }
+    }
+    let v = (|| {
+        let out = ts_command(tailscale_bin()?).args(["status", "--json"]).output().ok()?;
+        let j: Value = serde_json::from_slice(&out.stdout).ok()?;
+        owner_login_from_status(&j)
+    })();
+    // Only remember a success: a lookup that failed because Tailscale was
+    // still starting shouldn't lock the phone out for five minutes.
+    if v.is_some() {
+        *OWNER.lock().unwrap() = Some((std::time::Instant::now(), v.clone()));
+    }
+    v
+}
+
+fn owner_login_from_status(j: &Value) -> Option<String> {
+    let id = j.get("Self")?.get("UserID")?;
+    let id = id.as_u64().map(|n| n.to_string()).or_else(|| id.as_str().map(String::from))?;
+    j.get("User")?.get(&id)?.get("LoginName")?.as_str().map(String::from)
+}
+
+/// The login owning the tailnet node at `ip`, or None for a tagged node (owned
+/// by the tailnet, not a person) or an address Tailscale doesn't know.
+fn whois_login(ip: IpAddr) -> Option<String> {
+    static SEEN: Mutex<Option<HashMap<IpAddr, (std::time::Instant, Option<String>)>>> =
+        Mutex::new(None);
+    if let Some((at, v)) = SEEN.lock().unwrap().get_or_insert_with(HashMap::new).get(&ip) {
+        if at.elapsed() < TS_TTL {
+            return v.clone();
+        }
+    }
+    let v = (|| {
+        let out = ts_command(tailscale_bin()?)
+            .args(["whois", "--json", &ip.to_string()])
+            .output()
+            .ok()?;
+        let j: Value = serde_json::from_slice(&out.stdout).ok()?;
+        login_from_whois(&j)
+    })();
+    SEEN.lock()
+        .unwrap()
+        .get_or_insert_with(HashMap::new)
+        .insert(ip, (std::time::Instant::now(), v.clone()));
+    v
+}
+
+fn login_from_whois(j: &Value) -> Option<String> {
+    let tagged = j
+        .get("Node")
+        .and_then(|n| n.get("Tags"))
+        .and_then(|t| t.as_array())
+        .is_some_and(|t| !t.is_empty());
+    if tagged {
+        return None;
+    }
+    j.get("UserProfile")?.get("LoginName")?.as_str().map(String::from)
 }
 
 // ---- remote filesystem confinement ---------------------------------------
@@ -687,11 +822,12 @@ where
 
 async fn rpc(
     State(ctx): State<ServerCtx>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
     Path(command): Path<String>,
     headers: HeaderMap,
     Json(args): Json<Value>,
 ) -> Response {
-    if !authorized(&ctx, &headers) {
+    if !authorized(&ctx, &headers, peer).await {
         return (StatusCode::UNAUTHORIZED, Json(json!({ "error": "unauthorized" }))).into_response();
     }
     match dispatch_rpc(&ctx, &command, args).await {
@@ -1057,17 +1193,20 @@ struct WsQuery {
 
 async fn ws_upgrade(
     State(ctx): State<ServerCtx>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
     Query(q): Query<WsQuery>,
+    headers: HeaderMap,
     ws: WebSocketUpgrade,
 ) -> Response {
     // Fail closed: an empty configured token never authorizes, and the supplied
     // token is compared in constant time.
-    let ok = !ctx.token.is_empty()
+    let token_ok = !ctx.token.is_empty()
         && q
             .token
             .as_deref()
             .map(|t| constant_time_eq(t.as_bytes(), ctx.token.as_bytes()))
             .unwrap_or(false);
+    let ok = token_ok || (!ctx.token.is_empty() && tailnet_owner_device(&headers, peer).await);
     if !ok {
         return (StatusCode::UNAUTHORIZED, "unauthorized").into_response();
     }
@@ -1323,6 +1462,27 @@ mod tests {
         assert!(!is_cgnat(ip("100.128.0.0"))); // just above
         assert!(!is_cgnat(ip("192.168.0.26"))); // the LAN address
         assert!(!is_cgnat(ip("10.0.0.1")));
+    }
+
+    #[test]
+    fn tailnet_identity_parsing() {
+        // Shapes as printed by `tailscale status --json` / `whois --json`.
+        let status = json!({
+            "Self": { "UserID": 1172613179202242u64 },
+            "User": { "1172613179202242": { "LoginName": "me@example.com" } }
+        });
+        assert_eq!(owner_login_from_status(&status).as_deref(), Some("me@example.com"));
+
+        let phone = json!({ "Node": { "Tags": null }, "UserProfile": { "LoginName": "me@example.com" } });
+        assert_eq!(login_from_whois(&phone).as_deref(), Some("me@example.com"));
+        // A tagged node belongs to the tailnet, not a person: never the owner.
+        let server = json!({ "Node": { "Tags": ["tag:server"] }, "UserProfile": { "LoginName": "tagged-devices" } });
+        assert_eq!(login_from_whois(&server), None);
+
+        assert!(is_tailnet_ip("100.97.252.65".parse().unwrap()));
+        assert!(is_tailnet_ip("fd7a:115c:a1e0::1".parse().unwrap()));
+        assert!(!is_tailnet_ip("192.168.0.21".parse().unwrap()));
+        assert!(!is_tailnet_ip("127.0.0.1".parse().unwrap()));
     }
 
     #[test]
