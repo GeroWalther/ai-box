@@ -13,8 +13,10 @@
 import { useEffect, useRef, useState } from "react";
 import { Terminal as XTerm } from "@xterm/xterm";
 import { FitAddon } from "@xterm/addon-fit";
+import { WebLinksAddon } from "@xterm/addon-web-links";
+import { openUrl } from "@tauri-apps/plugin-opener";
 import "@xterm/xterm/css/xterm.css";
-import { ptyOpen, ptyWrite, ptyResize, ptyKill, notifyUser } from "../lib/api";
+import { ptyOpen, ptyWrite, ptyResize, ptyKill, notifyUser, copyToClipboard } from "../lib/api";
 import { quoteForShell, useFileDrop } from "../hooks/useFileDrop";
 import { cancelStream, isTauri } from "../lib/transport";
 import { remoteStoreMerge } from "../lib/remoteStore";
@@ -37,6 +39,43 @@ function fromB64(s: string): Uint8Array {
   for (let i = 0; i < bin.length; i++) arr[i] = bin.charCodeAt(i);
   return arr;
 }
+// Copy and links are the terminal's own job. Left to the program in the shell
+// (Claude Code's "c to copy" runs pbcopy; its login link runs `open`), they
+// work only while that shell's macOS login session is alive — and a shell that
+// outlived a logout silently loses both. Here the app does them: on the Mac
+// through the native side, on the phone through the browser.
+
+/** Put text on the clipboard of the device you are looking at. */
+async function copyText(text: string): Promise<void> {
+  if (!text) return;
+  try {
+    if (isTauri()) await copyToClipboard(text);
+    else await navigator.clipboard.writeText(text);
+  } catch (e) {
+    logError("terminal.copy", e);
+  }
+}
+
+/** Open a link from the terminal in the browser. Web links only: a terminal
+ *  program must not be able to launch arbitrary URL schemes. */
+function openLink(uri: string): void {
+  if (!/^https?:\/\//i.test(uri)) return;
+  if (isTauri()) openUrl(uri).catch((e) => logError("terminal.link", e));
+  else window.open(uri, "_blank", "noopener,noreferrer");
+}
+
+/** OSC 52 payload (`<targets>;<base64>`) → the text to copy. `?` (a program
+ *  asking to READ the clipboard) is refused: no program gets your clipboard. */
+function osc52Text(data: string): string | null {
+  const b64 = data.slice(data.indexOf(";") + 1);
+  if (!b64 || b64 === "?") return null;
+  try {
+    return new TextDecoder().decode(fromB64(b64));
+  } catch {
+    return null;
+  }
+}
+
 /** The live xterm behind each tab, so the phone's key bar can ask which arrow
  *  sequences the program running in it expects. */
 const terms = new Map<string, XTerm>();
@@ -382,6 +421,14 @@ function TermPane({
       cursorBlink: true,
       scrollback: 5000,
       theme: terminalTheme(),
+      // Programs that take the mouse (Claude, vim) would otherwise make text
+      // unselectable: Option-drag selects anyway, as in iTerm and Terminal.
+      macOptionClickForcesSelection: true,
+      // Links a program marks up as such (OSC 8) — Claude's login link.
+      linkHandler: {
+        activate: (_e, uri) => openLink(uri),
+        allowNonHttpProtocols: false,
+      },
     });
     // Follow theme changes live, without restarting the shell.
     const onTheme = (e: Event) => {
@@ -390,6 +437,20 @@ function TermPane({
     window.addEventListener(THEME_EVENT, onTheme);
     const fit = new FitAddon();
     term.loadAddon(fit);
+    // Plain URLs in the output, wrapped across lines included, are clickable.
+    term.loadAddon(new WebLinksAddon((_e, uri) => openLink(uri)));
+    // ⌘C copies the selection. Without one it does nothing (Ctrl+C, not ⌘C,
+    // is the interrupt), and every other key goes to the shell as before.
+    term.attachCustomKeyEventHandler((e) => {
+      const isCopy =
+        e.type === "keydown" && e.metaKey && !e.ctrlKey && !e.altKey && e.key.toLowerCase() === "c";
+      if (isCopy && term.hasSelection()) {
+        void copyText(term.getSelection());
+        e.preventDefault();
+        return false;
+      }
+      return true;
+    });
     term.open(host);
     termRef.current = term;
     fitRef.current = fit;
@@ -436,6 +497,15 @@ function TermPane({
     const osc777 = term.parser.registerOscHandler(777, (data) => {
       const [kind, , ...body] = data.split(";");
       if (kind === "notify") ping(body.join(";"));
+      return true;
+    });
+    // A program copying to the clipboard (OSC 52) — Claude Code's "c to copy",
+    // tmux, vim. Only while you are looking at this tab: output replayed on
+    // re-attach, or a background tab, must not overwrite your clipboard.
+    let replaying = false; // set while a re-attach's history is being written
+    const osc52 = term.parser.registerOscHandler(52, (data) => {
+      const text = osc52Text(data);
+      if (text && !replaying && activeRef.current && document.hasFocus()) void copyText(text);
       return true;
     });
 
@@ -529,6 +599,13 @@ function TermPane({
                 term.reset();
                 firstChunk = false;
                 setReconnecting(false);
+                // The first chunk is the replayed history: nothing in it is
+                // a fresh request to copy.
+                replaying = true;
+                term.write(fromB64(ev.data), () => {
+                  replaying = false;
+                });
+                return;
               }
               term.write(fromB64(ev.data));
             } else if (ev.type === "exit") {
@@ -568,6 +645,7 @@ function TermPane({
       window.removeEventListener(THEME_EVENT, onTheme);
       osc9.dispose();
       osc777.dispose();
+      osc52.dispose();
       if (terms.get(id) === term) terms.delete(id);
       term.dispose();
       if (termRef.current === term) termRef.current = null;

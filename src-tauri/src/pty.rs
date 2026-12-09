@@ -139,6 +139,74 @@ struct SavedTerm {
     /// Recent raw terminal output, base64.
     #[serde(default)]
     screen: String,
+    /// The Claude Code conversation running in the shell when we last looked,
+    /// if any. A tab restored with one reopens it (`claude --resume`), so a
+    /// reboot or a crashed login costs the program, not the conversation.
+    #[serde(default)]
+    resume: Option<String>,
+}
+
+/// A Claude Code session id: a UUID. It is typed into a shell, so nothing else
+/// gets through.
+fn is_session_id(s: &str) -> bool {
+    s.len() == 36
+        && s.chars().enumerate().all(|(i, c)| {
+            if matches!(i, 8 | 13 | 18 | 23) { c == '-' } else { c.is_ascii_hexdigit() }
+        })
+}
+
+/// The conversation of a `claude` running directly in the shell `shell_pid`.
+/// Claude Code keeps `~/.claude/sessions/<pid>.json` for each live process,
+/// naming the session it is in; finding one for a child of the shell is both
+/// "Claude is running here" and "this is the conversation".
+#[cfg(target_os = "macos")]
+fn claude_session_under(shell_pid: u32) -> Option<String> {
+    let home = std::env::var("HOME").ok()?;
+    claude_session_in(shell_pid, &Path::new(&home).join(".claude/sessions"))
+}
+
+/// `claude_session_under`, reading the session files from `dir`.
+#[cfg(target_os = "macos")]
+fn claude_session_in(shell_pid: u32, dir: &Path) -> Option<String> {
+    extern "C" {
+        fn proc_listchildpids(ppid: i32, buffer: *mut i32, buffersize: i32) -> i32;
+    }
+    let mut kids = [0i32; 256];
+    // SAFETY: the buffer is ours and its size in bytes is passed alongside.
+    let n = unsafe {
+        proc_listchildpids(shell_pid as i32, kids.as_mut_ptr(), std::mem::size_of_val(&kids) as i32)
+    };
+    if n <= 0 {
+        return None;
+    }
+    kids[..(n as usize).min(kids.len())].iter().filter(|&&p| p > 0).find_map(|&pid| {
+        let text = std::fs::read_to_string(dir.join(format!("{pid}.json"))).ok()?;
+        let v: serde_json::Value = serde_json::from_str(&text).ok()?;
+        // A file left behind by an earlier process with a recycled pid names
+        // a different pid inside.
+        if v["pid"].as_i64() != Some(pid as i64) {
+            return None;
+        }
+        let id = v["sessionId"].as_str()?;
+        is_session_id(id).then(|| id.to_string())
+    })
+}
+
+/// What is typed into a restored shell to reopen its Claude conversation.
+fn resume_line(program: &str, conv: &str) -> String {
+    format!("{program} --resume {conv}\r")
+}
+
+/// The program `resume_line` starts. Tests type a no-op instead: they check
+/// what reaches the shell, and must not start a real Claude session.
+#[cfg(not(test))]
+const RESUME_PROGRAM: &str = "claude";
+#[cfg(test)]
+const RESUME_PROGRAM: &str = ": claude";
+
+#[cfg(not(target_os = "macos"))]
+fn claude_session_under(_shell_pid: u32) -> Option<String> {
+    None
 }
 
 fn now_ms() -> u64 {
@@ -368,11 +436,21 @@ struct PtySession {
     /// Whether anyone has typed into this shell. A session nobody touched has
     /// nothing worth remembering — see `snapshot`.
     saw_input: AtomicBool,
+    /// The Claude conversation running in this shell as of the last save.
+    resume: Mutex<Option<String>>,
 }
 
 impl PtySession {
     /// Write this session's screen + cwd to disk so the next launch can restore it.
     fn snapshot(&self) {
+        self.save(true);
+    }
+
+    /// `snapshot`, with a choice about Claude. While the shell runs, look at
+    /// what is running in it. Once it has exited, keep what was last seen: a
+    /// shell killed out from under a running `claude` (a reboot, a login
+    /// ending) should still come back to that conversation.
+    fn save(&self, look_for_claude: bool) {
         if self.closed.load(Ordering::Relaxed) {
             return; // tab is gone; its record has been deleted on purpose
         }
@@ -391,6 +469,10 @@ impl PtySession {
         if cwd.is_some() {
             *last = cwd.clone();
         }
+        let mut resume = self.resume.lock().unwrap();
+        if look_for_claude {
+            *resume = pid.and_then(claude_session_under);
+        }
         write_record(
             &self.id,
             &SavedTerm {
@@ -398,6 +480,7 @@ impl PtySession {
                 cwd: cwd.or_else(|| last.clone()),
                 saved_at: now_ms(),
                 screen: b64(&screen),
+                resume: resume.clone(),
             },
         );
         self.bytes_saved.store(seen, Ordering::Relaxed);
@@ -526,6 +609,19 @@ impl PtyRegistry {
         prune_records();
     }
 
+    /// The terminal service is being replaced (it belongs to a login that has
+    /// ended; see `ptyd`). Save every session — screen, directory, the Claude
+    /// conversation in it — and stop saving, so nothing the dying shells print
+    /// on the way out overwrites that. The caller then exits, which ends them.
+    pub fn retire(&self) {
+        for s in self.sessions.lock().unwrap().values() {
+            if !s.dead.load(Ordering::Relaxed) {
+                s.snapshot();
+            }
+            s.closed.store(true, Ordering::Relaxed);
+        }
+    }
+
     /// Attach to a live session (returning its replay buffer) or spawn a fresh
     /// shell. Resizes the PTY to the attaching client's viewport.
     fn attach(
@@ -558,6 +654,10 @@ impl PtyRegistry {
         // on a previous run, pick up where it left off — same directory, and the
         // old transcript seeded into the replay buffer below.
         let saved = load_record(id);
+        let resume = saved
+            .as_ref()
+            .and_then(|r| r.resume.clone())
+            .filter(|s| is_session_id(s));
 
         let pair = native_pty_system()
             .openpty(size)
@@ -650,9 +750,22 @@ impl PtyRegistry {
             // The restored seed is already on disk, so it is not "unsaved".
             bytes_seen: AtomicU64::new(seed.len() as u64),
             bytes_saved: AtomicU64::new(seed.len() as u64),
-            saw_input: AtomicBool::new(false),
+            // Reopening a conversation is real work, worth saving like typing.
+            saw_input: AtomicBool::new(resume.is_some()),
+            resume: Mutex::new(resume.clone()),
         });
         map.insert(id.to_string(), session.clone());
+
+        // Claude was running here when the old shell went away: start it again
+        // on the same conversation. Typed ahead, so the shell reads it once its
+        // startup files have run, exactly as if you had typed it yourself.
+        if let Some(conv) = &resume {
+            let _ = session
+                .writer
+                .lock()
+                .unwrap()
+                .write_all(resume_line(RESUME_PROGRAM, conv).as_bytes());
+        }
 
         // Reader thread (portable-pty is blocking): fan output into the replay
         // buffer + broadcast. On EOF the shell has exited.
@@ -678,8 +791,15 @@ impl PtyRegistry {
                 }
             }
             // The shell exited. Snapshot the final screen so "Restart shell" — and
-            // the next app launch — still show what it left behind.
-            s2.snapshot();
+            // the next app launch — still show what it left behind. A shell you
+            // ended yourself (`exit`) leaves nothing to reopen; one that was
+            // killed keeps the Claude conversation it was running.
+            let ended_cleanly =
+                matches!(s2.child.lock().unwrap().try_wait(), Ok(Some(st)) if st.success());
+            if ended_cleanly {
+                *s2.resume.lock().unwrap() = None;
+            }
+            s2.save(false);
             s2.dead.store(true, Ordering::Relaxed);
             let _ = s2.tx.send(Vec::new()); // wake any subscriber so it emits Exit
         });
@@ -1151,6 +1271,130 @@ mod tests {
             saved.is_some(),
             "the ticker must persist a resting terminal without any quit hook"
         );
+    }
+
+    const CONV: &str = "3bd2b663-23da-4935-b738-596772de8e04";
+
+    /// The session id is typed into a shell, so only a UUID may pass.
+    #[test]
+    fn only_a_uuid_counts_as_a_claude_session_id() {
+        assert!(is_session_id(CONV));
+        for bad in [
+            "",
+            "3bd2b663-23da-4935-b738-596772de8e0",
+            "3bd2b663-23da-4935-b738-596772de8e04; rm -rf ~",
+            "3bd2b663x23da-4935-b738-596772de8e04",
+            "$(touch /tmp/x)-4935-b738-596772de8e04",
+            "3bd2b663-23da-4935-b738-596772de8e0\r",
+        ] {
+            assert!(!is_session_id(bad), "{bad:?} must not pass");
+        }
+        assert_eq!(resume_line("claude", CONV), format!("claude --resume {CONV}\r"));
+    }
+
+    /// Records written before `resume` existed still load.
+    #[test]
+    fn an_old_record_without_a_conversation_still_loads() {
+        let rec: SavedTerm = serde_json::from_str(r#"{"v":2,"cwd":"/tmp","saved_at":1,"screen":""}"#).unwrap();
+        assert_eq!(rec.resume, None);
+        assert_eq!(rec.cwd.as_deref(), Some("/tmp"));
+    }
+
+    /// Claude is found through its session file, for a child of the shell only,
+    /// and a file whose pid does not match (a recycled pid) is ignored.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_claude_running_in_the_shell_is_found_by_its_session_file() {
+        let dir = std::env::temp_dir().join(format!("ai-box-claude-{}", uuid::Uuid::new_v4().simple()));
+        std::fs::create_dir_all(&dir).unwrap();
+        // This test process stands in for the shell; a child of it for claude.
+        let mut kid = std::process::Command::new("/bin/sleep").arg("30").spawn().unwrap();
+        let pid = kid.id();
+        let me = std::process::id();
+
+        assert_eq!(claude_session_in(me, &dir), None, "no session file: nothing found");
+
+        std::fs::write(dir.join(format!("{pid}.json")), format!(r#"{{"pid":{},"sessionId":"{CONV}"}}"#, pid + 1)).unwrap();
+        assert_eq!(claude_session_in(me, &dir), None, "a file naming another pid is stale");
+
+        std::fs::write(dir.join(format!("{pid}.json")), format!(r#"{{"pid":{pid},"sessionId":"not-a-uuid"}}"#)).unwrap();
+        assert_eq!(claude_session_in(me, &dir), None, "a malformed id is ignored");
+
+        std::fs::write(dir.join(format!("{pid}.json")), format!(r#"{{"pid":{pid},"sessionId":"{CONV}"}}"#)).unwrap();
+        assert_eq!(claude_session_in(me, &dir).as_deref(), Some(CONV));
+        assert_eq!(claude_session_in(pid, &dir), None, "only children of the given shell count");
+
+        let _ = kid.kill();
+        let _ = kid.wait();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A tab saved with a Claude conversation reopens it in its new shell.
+    #[test]
+    fn a_restored_tab_reopens_its_claude_conversation() {
+        let reg = PtyRegistry::default();
+        let id = "test-restore-resumes-claude";
+        delete_record(id);
+        write_record(
+            id,
+            &SavedTerm {
+                v: RECORD_FORMAT,
+                cwd: None,
+                saved_at: now_ms(),
+                screen: b64(b"claude was here"),
+                resume: Some(CONV.to_string()),
+            },
+        );
+
+        let (session, _rx, _replay) = reg.attach(id, 24, 120).unwrap();
+        let mut seen = String::new();
+        for _ in 0..100 {
+            std::thread::sleep(Duration::from_millis(50));
+            seen = String::from_utf8_lossy(&drain(&session)).into_owned();
+            if seen.contains(&format!("--resume {CONV}")) {
+                break;
+            }
+        }
+        assert!(seen.contains(&format!("claude --resume {CONV}")), "resume was not typed: {seen:?}");
+        assert!(session.saw_input.load(Ordering::Relaxed), "a reopened conversation is worth saving");
+        pty_kill_core(id, &reg);
+    }
+
+    /// Retiring saves every tab, then stops: what the shells print while the
+    /// service goes down must not overwrite the saved screen.
+    #[test]
+    fn retiring_saves_each_tab_and_then_stops_saving() {
+        let reg = PtyRegistry::default();
+        let id = "test-retire-freezes";
+        delete_record(id);
+        let (session, _rx, _) = reg.attach(id, 24, 80).unwrap();
+        pty_write_core(id, &b64(b"echo BEFORE_$((1+1))\n"), &reg).unwrap();
+        for _ in 0..100 {
+            std::thread::sleep(Duration::from_millis(50));
+            if String::from_utf8_lossy(&drain(&session)).contains("BEFORE_2") {
+                break;
+            }
+        }
+
+        reg.retire();
+        let saved = |rec: Option<SavedTerm>| {
+            let rec = rec.expect("retire saved the tab");
+            let bytes = base64::engine::general_purpose::STANDARD.decode(rec.screen).unwrap();
+            String::from_utf8_lossy(&bytes).into_owned()
+        };
+        assert!(saved(load_record(id)).contains("BEFORE_2"));
+
+        pty_write_core(id, &b64(b"echo AFTER_$((2+2))\n"), &reg).unwrap();
+        for _ in 0..100 {
+            std::thread::sleep(Duration::from_millis(50));
+            if String::from_utf8_lossy(&drain(&session)).contains("AFTER_4") {
+                break;
+            }
+        }
+        session.snapshot();
+        assert!(!saved(load_record(id)).contains("AFTER_4"), "a retired tab must not be saved again");
+
+        pty_kill_core(id, &reg);
     }
 
     fn drain(session: &Arc<PtySession>) -> Vec<u8> {

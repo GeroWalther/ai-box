@@ -1716,6 +1716,35 @@ fn notify_user(app: tauri::AppHandle, title: String, body: String) {
     tasks::notify(&app, &title, &body);
 }
 
+/// Put text on the Mac's clipboard, for the terminal: a selection copied with
+/// ⌘C, or a program asking to copy (OSC 52 — Claude Code's "c to copy").
+/// Done by the app rather than by the webview, which refuses clipboard writes
+/// that don't come straight from a key press, and rather than by `pbcopy` in
+/// the shell, which only works while that shell's login session is alive.
+#[tauri::command]
+fn copy_to_clipboard(text: String) -> Result<(), String> {
+    use std::io::Write;
+    const MAX: usize = 4 * 1024 * 1024;
+    if text.len() > MAX {
+        return Err("too much text to copy".into());
+    }
+    let mut child = std::process::Command::new("/usr/bin/pbcopy")
+        // pbcopy reads its input in the locale's encoding: without UTF-8,
+        // Japanese (any non-ASCII) text arrives mangled.
+        .env("LANG", "en_US.UTF-8")
+        .stdin(std::process::Stdio::piped())
+        .spawn()
+        .map_err(|e| format!("pbcopy: {e}"))?;
+    child
+        .stdin
+        .take()
+        .ok_or("pbcopy: no input")?
+        .write_all(text.as_bytes())
+        .map_err(|e| format!("pbcopy: {e}"))?;
+    let status = child.wait().map_err(|e| format!("pbcopy: {e}"))?;
+    if status.success() { Ok(()) } else { Err(format!("pbcopy failed ({status})")) }
+}
+
 /// Ids of the shells still running — after a relaunch, the tabs whose
 /// programs never stopped.
 #[tauri::command]
@@ -2950,6 +2979,7 @@ pub fn run() {
             pty_write,
             pty_list,
             notify_user,
+            copy_to_clipboard,
             pty_resize,
             pty_kill,
             system_info,

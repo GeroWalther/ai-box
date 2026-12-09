@@ -22,7 +22,20 @@
 //   {"op":"kill","id"}                      (no reply)
 //   {"op":"list"}                           → {"sessions":[…]}
 //   {"op":"exit"}                           daemon exits if nothing is running
+//   {"op":"retire"}                         save every tab, then exit (ending its shells)
 // An attach connection stays open; closing it detaches without ending the shell.
+//
+// A service from an earlier login. Detached as it is, the service outlives a
+// logout — including the forced one macOS performs when WindowServer crashes.
+// Its shells then sit in a login session that has ended: no keychain (Claude
+// and `gh` find no credentials), no clipboard, no opening links, no looking up
+// your own user ("No user exists for uid 501"). Everything run in them fails in
+// ways that look unrelated. So `hello` reports the macOS login session (audit
+// session id) the service runs in, and the app, on connecting, replaces a
+// service from another login: `retire` saves each tab — screen, directory and
+// the Claude conversation in it — and the next service restores them, with
+// `claude --resume` typed back in. A service from before this field existed is
+// recognised by age instead: started before this login's loginwindow.
 
 use std::io::{BufRead, BufReader, Write};
 use std::os::unix::net::UnixStream as StdStream;
@@ -44,6 +57,106 @@ pub const DAEMON_ARG: &str = "--pty-daemon";
 
 /// With no shells and nobody attached for this long, the service exits.
 const IDLE_EXIT: Duration = Duration::from_secs(10 * 60);
+
+/// The macOS login session this process runs in: its audit session id, and
+/// whether that session has the GUI (the logged-in desktop). Every process of
+/// one login shares the id — the app, the service it starts (setsid changes
+/// the process session, not this), Terminal and iTerm windows — and the next
+/// login gets a new one.
+#[cfg(target_os = "macos")]
+pub fn login_session() -> Option<(i32, bool)> {
+    // <bsm/audit.h>: struct auditinfo_addr.
+    #[repr(C)]
+    struct AuditInfoAddr {
+        auid: u32,
+        mask_success: u32,
+        mask_failure: u32,
+        term_port: i32,
+        term_type: u32,
+        term_addr: [u32; 4],
+        asid: i32,
+        flags: u64,
+    }
+    const AU_SESSION_FLAG_HAS_GRAPHIC_ACCESS: u64 = 0x0010;
+    extern "C" {
+        fn getaudit_addr(info: *mut AuditInfoAddr, len: i32) -> i32;
+    }
+    // SAFETY: plain C struct, zero is a valid value for every field; the size
+    // passed is the struct's own.
+    let mut info: AuditInfoAddr = unsafe { std::mem::zeroed() };
+    let rc = unsafe { getaudit_addr(&mut info, std::mem::size_of::<AuditInfoAddr>() as i32) };
+    (rc == 0 && info.asid > 0)
+        .then_some((info.asid, info.flags & AU_SESSION_FLAG_HAS_GRAPHIC_ACCESS != 0))
+}
+
+#[cfg(not(target_os = "macos"))]
+pub fn login_session() -> Option<(i32, bool)> {
+    None
+}
+
+/// Does the service that said `hello` belong to a login other than ours?
+/// Asked only from the desktop login itself: an AI Box started some other way
+/// (over ssh, say) must not take the desktop's shells away.
+fn from_another_login(hello: &Value) -> bool {
+    let Some((mine, has_gui)) = login_session() else { return false };
+    if !has_gui {
+        return false;
+    }
+    match hello["asid"].as_i64() {
+        Some(theirs) => theirs != mine as i64,
+        // A service from before `asid` was reported.
+        None => hello["pid"]
+            .as_u64()
+            .is_some_and(|pid| started_before_this_login(pid as u32)),
+    }
+}
+
+/// Whether `pid` started before the loginwindow of the current login — which
+/// a process from an earlier login necessarily did.
+#[cfg(target_os = "macos")]
+fn started_before_this_login(pid: u32) -> bool {
+    extern "C" {
+        fn getuid() -> u32;
+    }
+    // SAFETY: getuid cannot fail.
+    let uid = unsafe { getuid() };
+    let Ok(out) = std::process::Command::new("/bin/ps").args(["-axo", "pid=,uid=,etime=,comm="]).output()
+    else {
+        return false;
+    };
+    let (mut theirs, mut login) = (None, None);
+    for line in String::from_utf8_lossy(&out.stdout).lines() {
+        let f: Vec<&str> = line.split_whitespace().collect();
+        if f.len() < 4 {
+            continue;
+        }
+        let age = parse_etime(f[2]);
+        if f[0] == pid.to_string() {
+            theirs = age;
+        } else if f[1] == uid.to_string() && f[3..].join(" ").ends_with("/loginwindow") {
+            login = age;
+        }
+    }
+    matches!((theirs, login), (Some(t), Some(l)) if t > l)
+}
+
+#[cfg(not(target_os = "macos"))]
+fn started_before_this_login(_pid: u32) -> bool {
+    false
+}
+
+/// `ps` elapsed time, `[[dd-]hh:]mm:ss`, in seconds.
+fn parse_etime(s: &str) -> Option<u64> {
+    let (days, rest) = match s.split_once('-') {
+        Some((d, r)) => (d.parse::<u64>().ok()?, r),
+        None => (0, s),
+    };
+    let mut secs = 0;
+    for part in rest.split(':') {
+        secs = secs * 60 + part.parse::<u64>().ok()?;
+    }
+    Some(days * 86_400 + secs)
+}
 
 fn socket_path() -> String {
     // Overridable so tests can run a service of their own without touching
@@ -146,7 +259,12 @@ async fn handle(stream: tokio::net::UnixStream, reg: Arc<PtyRegistry>) {
         let n = |k: &str, d: u64| req[k].as_u64().unwrap_or(d) as u16;
         match req["op"].as_str().unwrap_or("") {
             "hello" => {
-                let _ = tx.send(json!({ "v": PROTO, "pid": std::process::id(), "sessions": reg.live_count() }));
+                let _ = tx.send(json!({
+                    "v": PROTO,
+                    "pid": std::process::id(),
+                    "sessions": reg.live_count(),
+                    "asid": login_session().map(|(asid, _)| asid),
+                }));
             }
             "attach" if attach_task.is_none() => {
                 let (reg, sink, gone) = (reg.clone(), ChanSink(tx.clone()), gone.clone());
@@ -173,6 +291,11 @@ async fn handle(stream: tokio::net::UnixStream, reg: Arc<PtyRegistry>) {
                     let _ = std::fs::remove_file(socket_path());
                     std::process::exit(0);
                 }
+            }
+            "retire" => {
+                reg.retire();
+                let _ = std::fs::remove_file(socket_path());
+                std::process::exit(0);
             }
             _ => {}
         }
@@ -216,6 +339,10 @@ impl DaemonClient {
         let mut s = StdStream::connect(socket_path()).ok()?;
         s.set_read_timeout(Some(Duration::from_secs(2))).ok()?;
         let hello = request(&mut s, json!({ "op": "hello" }))?;
+        if from_another_login(&hello) {
+            replace_stale(s, hello["pid"].as_u64().map(|p| p as i32));
+            return None;
+        }
         let v = hello["v"].as_u64().unwrap_or(0);
         if v != PROTO {
             // An older service from before an update. Replace it if it is idle;
@@ -324,6 +451,43 @@ fn request(s: &mut StdStream, v: Value) -> Option<Value> {
     serde_json::from_str(&line).ok()
 }
 
+/// Make a service from an ended login go away, so a fresh one can start in
+/// this login. Asked first (`retire`: it saves every tab, Claude conversations
+/// included, then exits); a service too old to know `retire` is stopped with
+/// SIGTERM instead — its tabs come back from the snapshot it saved at most a
+/// few seconds ago. Returns once it is gone, or has had every chance to go.
+fn replace_stale(mut s: StdStream, pid: Option<i32>) {
+    extern "C" {
+        fn kill(pid: i32, sig: i32) -> i32;
+    }
+    const SIGTERM: i32 = 15;
+    const SIGKILL: i32 = 9;
+    let _ = send_line(&mut s, &json!({ "op": "retire" }));
+    drop(s);
+    let Some(pid) = pid.filter(|&p| p > 1 && p as u32 != std::process::id()) else {
+        std::thread::sleep(Duration::from_millis(500));
+        return;
+    };
+    // SAFETY: signal 0 only checks that the process exists.
+    let alive = || unsafe { kill(pid, 0) } == 0;
+    let wait_gone = |ms: u64| {
+        let until = Instant::now() + Duration::from_millis(ms);
+        while alive() && Instant::now() < until {
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        !alive()
+    };
+    if wait_gone(2000) {
+        return;
+    }
+    // SAFETY: plain syscalls on a pid that answered as our terminal service.
+    unsafe { kill(pid, SIGTERM) };
+    if !wait_gone(2000) {
+        unsafe { kill(pid, SIGKILL) };
+        wait_gone(1000);
+    }
+}
+
 /// Start the service as a process of its own: new session (setsid), so
 /// quitting the app — or the terminal it was launched from, in development —
 /// sends it nothing; no inherited stdio; its own log for when things go wrong.
@@ -394,6 +558,76 @@ mod tests {
         fn text(&self) -> String {
             String::from_utf8_lossy(&self.0.lock().unwrap()).into_owned()
         }
+    }
+
+    #[test]
+    fn ps_elapsed_times_parse() {
+        assert_eq!(parse_etime("00:05"), Some(5));
+        assert_eq!(parse_etime("43:25"), Some(43 * 60 + 25));
+        assert_eq!(parse_etime("09:58:09"), Some(9 * 3600 + 58 * 60 + 9));
+        assert_eq!(parse_etime("12-19:52:22"), Some(12 * 86_400 + 19 * 3600 + 52 * 60 + 22));
+        assert_eq!(parse_etime("x"), None);
+    }
+
+    /// The check that would have caught 2026-12-09: a service whose login
+    /// session is not ours is replaced; one in ours is kept.
+    #[test]
+    fn a_service_from_another_login_is_recognised() {
+        let Some((mine, true)) = login_session() else {
+            eprintln!("not in a desktop login session; nothing to compare against");
+            return;
+        };
+        assert!(!from_another_login(&json!({ "v": PROTO, "asid": mine })), "our own login");
+        assert!(from_another_login(&json!({ "v": PROTO, "asid": mine + 1 })), "an earlier login");
+        // A service from before `asid` was reported: judged by its age.
+        assert!(
+            !from_another_login(&json!({ "v": PROTO, "pid": std::process::id() })),
+            "this process started after the current login"
+        );
+        assert!(
+            from_another_login(&json!({ "v": PROTO, "pid": 1 })),
+            "launchd started before the current login"
+        );
+        assert!(!from_another_login(&json!({ "v": PROTO })), "nothing to judge by: keep it");
+    }
+
+    /// A stale service too old to know `retire` is still made to go away.
+    #[test]
+    fn a_stale_service_that_ignores_retire_is_stopped() {
+        let dir = std::env::temp_dir().join(format!("ptyd-stale-{}", uuid::Uuid::new_v4().simple()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let sock = dir.join("s.sock");
+        // An old service: answers hello, ignores everything else, never exits.
+        let fake = r#"
+import socket, sys, os, json
+s = socket.socket(socket.AF_UNIX); s.bind(sys.argv[1]); s.listen(4)
+while True:
+    c, _ = s.accept()
+    for line in c.makefile():
+        if json.loads(line).get("op") == "hello":
+            c.sendall((json.dumps({"v": 1, "pid": os.getpid(), "sessions": 3}) + "\n").encode())
+"#;
+        let mut child = std::process::Command::new("/usr/bin/python3")
+            .args(["-I", "-c", fake, sock.to_str().unwrap()])
+            .spawn()
+            .unwrap();
+        let mut s = None;
+        for _ in 0..100 {
+            std::thread::sleep(Duration::from_millis(30));
+            if let Ok(c) = StdStream::connect(&sock) {
+                s = Some(c);
+                break;
+            }
+        }
+        let mut s = s.expect("fake service listening");
+        s.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        let hello = request(&mut s, json!({ "op": "hello" })).unwrap();
+        assert_eq!(hello["pid"].as_u64(), Some(child.id() as u64));
+
+        replace_stale(s, Some(child.id() as i32));
+        let status = child.try_wait().unwrap();
+        assert!(status.is_some(), "the stale service must be gone when replace_stale returns");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// The whole point of the service: a client goes away, and the shell —

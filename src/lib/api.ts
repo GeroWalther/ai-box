@@ -477,3 +477,6 @@ export const overlayPassClicks = (on: boolean, x?: number, y?: number) =>
 /** Take Escape globally while the bar is open — the panel is non-activating, so
  *  a local key handler stops hearing it the moment anything else takes focus. */
 export const overlayEscape = (active: boolean) => invokeCmd<void>("overlay_escape", { active });
+
+/** Put text on the Mac's clipboard (desktop only — see copy_to_clipboard). */
+export const copyToClipboard = (text: string) => invokeCmd<void>("copy_to_clipboard", { text });
